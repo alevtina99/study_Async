@@ -9,10 +9,29 @@ from dataclasses import dataclass
 import aiohttp
 import certifi
 
+from html_parser import HTMLParser
+
 logger = logging.getLogger("async_crawler")
 logger.setLevel(logging.INFO)
 
 DEFAULT_USER_AGENT = "AsyncCrawler/0.1 (educational; politeness-aware)"
+DEFAULT_MAX_RESPONSE_BYTES = 5_000_000
+
+HTML_CONTENT_TYPES = frozenset(
+    {
+        "text/html",
+        "application/xhtml+xml",
+        "text/xml",
+        "application/xml",
+    }
+)
+BINARY_CONTENT_PREFIXES = ("image/", "audio/", "video/")
+BINARY_CONTENT_TYPES = frozenset(
+    {
+        "application/pdf",
+        "application/octet-stream",
+    }
+)
 
 
 class FetchError(Exception):
@@ -49,6 +68,17 @@ class RequestRecord:
     size: int = 0
 
 
+@dataclass(slots=True)
+class DownloadResult:
+    """Успешная загрузка с метаданными ответа."""
+
+    body: str
+    status: int
+    final_url: str
+    content_type: str
+    size: int
+
+
 class AsyncCrawler:
     """Загружает страницы через одну ``aiohttp.ClientSession``.
 
@@ -64,17 +94,23 @@ class AsyncCrawler:
         connect_timeout: float = 10.0,
         read_timeout: float = 20.0,
         user_agent: str = DEFAULT_USER_AGENT,
+        parser: HTMLParser | None = None,
+        max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
     ) -> None:
         if max_concurrent < 1:
             raise ValueError("max_concurrent должен быть не меньше 1")
         if min(total_timeout, connect_timeout, read_timeout) <= 0:
             raise ValueError("таймауты должны быть больше 0")
+        if max_response_bytes < 1:
+            raise ValueError("max_response_bytes должен быть не меньше 1")
 
         self.max_concurrent = max_concurrent
         self._total_timeout = total_timeout
         self._connect_timeout = connect_timeout
         self._read_timeout = read_timeout
         self._user_agent = user_agent
+        self._max_response_bytes = max_response_bytes
+        self.parser = parser or HTMLParser()
         self._semaphore = asyncio.Semaphore(max_concurrent)
         self._ssl = ssl.create_default_context(cafile=certifi.where())
         self._session: aiohttp.ClientSession | None = None
@@ -118,6 +154,64 @@ class AsyncCrawler:
         Сетевая ошибка, таймаут и HTTP-ошибка логируются и превращаются
         в ``FetchError``. Успешный ответ — строка тела страницы.
         """
+        downloaded = await self._download(url)
+        return downloaded.body
+
+    async def fetch_urls(self, urls: list[str]) -> dict[str, str]:
+        """Загружает список URL параллельно, не останавливаясь на ошибках.
+
+        В результате только успешные страницы. Ключ словаря — URL из списка:
+        повтор одного адреса оставляет последнее успешное тело, а каждая
+        попытка всё равно попадает в ``history``. Неудачные адреса описаны
+        там же и в логе.
+        """
+        if not urls:
+            return {}
+
+        logger.info("Параллельная загрузка: %s URL, лимит %s", len(urls), self.max_concurrent)
+        loaded = await asyncio.gather(*(self._fetch_safe(url) for url in urls))
+        return {url: body for url, body in loaded if body is not None}
+
+    async def fetch_and_parse(self, url: str) -> dict:
+        """Загружает страницу и возвращает разобранную структуру.
+
+        Сетевая ошибка по-прежнему выбрасывает ``FetchError``.
+        Ошибка разбора HTML остаётся внутри словаря, в поле ``warnings``.
+        База для относительных ссылок — финальный URL после редиректов.
+        """
+        downloaded = await self._download(url)
+        logger.info("Парсинг: %s", url)
+
+        if downloaded.content_type == "application/json":
+            page = self.parser._blank(url)
+            page["final_url"] = downloaded.final_url
+            self.parser._warn(
+                page,
+                url,
+                "content_type",
+                f"ответ {downloaded.content_type}, HTML не разбирался",
+            )
+            return page
+
+        page = await self.parser.parse_html(downloaded.body, downloaded.final_url)
+        page["url"] = url
+        page["final_url"] = downloaded.final_url
+        if downloaded.content_type and not _looks_like_html_type(downloaded.content_type):
+            self.parser._warn(
+                page,
+                url,
+                "content_type",
+                f"ожидался HTML, получен {downloaded.content_type}",
+            )
+        return page
+
+    async def close(self) -> None:
+        """Закрывает сессию и освобождает соединения пула."""
+        if self._session is not None and not self._session.closed:
+            await self._session.close()
+        self._session = None
+
+    async def _download(self, url: str) -> DownloadResult:
         session = self._ensure_session()
         async with self._semaphore:
             logger.info("Начало загрузки: %s", url)
@@ -125,8 +219,31 @@ class AsyncCrawler:
             try:
                 async with session.get(url) as response:
                     response.raise_for_status()
-                    body = await response.text()
+                    content_type = _normalize_content_type(response.headers.get("Content-Type"))
+                    if _is_binary_content_type(content_type):
+                        raise self._fail(
+                            url,
+                            "UnsupportedContentType",
+                            f"тип содержимого не поддерживается: {content_type or 'неизвестно'}",
+                            time.perf_counter() - started,
+                            status=response.status,
+                        )
+
+                    raw = await response.content.read(self._max_response_bytes + 1)
+                    if len(raw) > self._max_response_bytes:
+                        raise self._fail(
+                            url,
+                            "ResponseTooLarge",
+                            f"тело больше {self._max_response_bytes} байт",
+                            time.perf_counter() - started,
+                            status=response.status,
+                        )
+
+                    body = raw.decode(response.charset or "utf-8", errors="replace")
                     status = response.status
+                    final_url = str(response.url)
+            except FetchError:
+                raise
             except aiohttp.ClientResponseError as exc:
                 raise self._fail(
                     url,
@@ -158,44 +275,30 @@ class AsyncCrawler:
                 ) from exc
 
             elapsed = time.perf_counter() - started
+            size = len(body)
             self.history.append(
                 RequestRecord(
                     url=url,
                     ok=True,
                     status=status,
                     elapsed=elapsed,
-                    size=len(body),
+                    size=size,
                 )
             )
             logger.info(
                 "Успешно: %s | HTTP %s | %s симв. | %.3f с",
                 url,
                 status,
-                len(body),
+                size,
                 elapsed,
             )
-            return body
-
-    async def fetch_urls(self, urls: list[str]) -> dict[str, str]:
-        """Загружает список URL параллельно, не останавливаясь на ошибках.
-
-        В результате только успешные страницы. Ключ словаря — URL, поэтому
-        повтор одного и того же адреса сохраняет последнее тело, а каждая
-        попытка всё равно остаётся в ``history``. Неудачные адреса описаны
-        там же и в логе.
-        """
-        if not urls:
-            return {}
-
-        logger.info("Параллельная загрузка: %s URL, лимит %s", len(urls), self.max_concurrent)
-        loaded = await asyncio.gather(*(self._fetch_safe(url) for url in urls))
-        return {url: body for url, body in loaded if body is not None}
-
-    async def close(self) -> None:
-        """Закрывает сессию и освобождает соединения пула."""
-        if self._session is not None and not self._session.closed:
-            await self._session.close()
-        self._session = None
+            return DownloadResult(
+                body=body,
+                status=status,
+                final_url=final_url,
+                content_type=content_type,
+                size=size,
+            )
 
     async def _fetch_safe(self, url: str) -> tuple[str, str | None]:
         try:
@@ -224,3 +327,21 @@ class AsyncCrawler:
             )
         )
         return FetchError(url, error_type, message, status=status)
+
+
+def _normalize_content_type(value: str | None) -> str:
+    if not value:
+        return ""
+    return value.split(";", 1)[0].strip().lower()
+
+
+def _is_binary_content_type(content_type: str) -> bool:
+    if not content_type:
+        return False
+    if content_type in BINARY_CONTENT_TYPES:
+        return True
+    return content_type.startswith(BINARY_CONTENT_PREFIXES)
+
+
+def _looks_like_html_type(content_type: str) -> bool:
+    return content_type in HTML_CONTENT_TYPES

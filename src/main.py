@@ -4,7 +4,7 @@ import asyncio
 import time
 
 from crawler import AsyncCrawler, FetchError
-from utils import configure_stdio, format_report, setup_logging
+from utils import configure_stdio, format_parsed_page, format_report, setup_logging
 
 DEMO_URLS = [
     "https://example.com",
@@ -21,6 +21,13 @@ BENCHMARK_URLS = [
     "https://httpbin.org/delay/1?n=1",
     "https://httpbin.org/delay/1?n=2",
     "https://httpbin.org/delay/1?n=3",
+]
+
+PARSE_URLS = [
+    "https://example.com",
+    "https://httpbin.org/html",
+    "https://quotes.toscrape.com/",
+    "https://books.toscrape.com/",
 ]
 
 
@@ -69,12 +76,25 @@ async def compare_modes(crawler: AsyncCrawler, urls: list[str]) -> None:
         print("Сравнение неполное: часть адресов не ответила, цифры времени не показательны.")
 
 
+async def demo_parse(crawler: AsyncCrawler, urls: list[str]) -> None:
+    print("\nПарсинг страниц")
+    for url in urls:
+        try:
+            page = await crawler.fetch_and_parse(url)
+        except FetchError as exc:
+            print(f"Не загружено: {url}\n{exc}\n")
+            continue
+        print(format_parsed_page(page))
+        print()
+
+
 async def main() -> None:
     setup_logging()
     crawler = AsyncCrawler(max_concurrent=5)
     try:
         await load_demo(crawler, DEMO_URLS)
         await compare_modes(crawler, BENCHMARK_URLS)
+        await demo_parse(crawler, PARSE_URLS)
     finally:
         await crawler.close()
 
