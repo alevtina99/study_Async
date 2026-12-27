@@ -137,3 +137,5 @@ def test_rejects_invalid_limits():
         AsyncCrawler(max_concurrent=0)
     with pytest.raises(ValueError):
         AsyncCrawler(total_timeout=0)
+    with pytest.raises(ValueError):
+        AsyncCrawler(max_response_bytes=0)

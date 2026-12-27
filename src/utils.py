@@ -1,5 +1,6 @@
 """Логирование и текстовый отчёт."""
 
+import json
 import logging
 import sys
 
@@ -55,4 +56,32 @@ def format_report(records: list[RequestRecord], elapsed: float) -> str:
     )
     if elapsed > 0 and records:
         lines.append(f"Скорость: {len(records) / elapsed:.2f} запр/с")
+    return "\n".join(lines)
+
+
+def format_parsed_page(page: dict) -> str:
+    """Короткий итог разобранной страницы: объём текста, ссылки, картинки."""
+    links = page.get("links") or []
+    images = page.get("images") or []
+    headings = page.get("headings") or []
+    summary = {
+        "url": page.get("url", ""),
+        "title": page.get("title", ""),
+        "text_length": len(page.get("text") or ""),
+        "links_count": len(links),
+        "links": links,
+        "images_count": len(images),
+    }
+    lines = [json.dumps(summary, ensure_ascii=False, indent=2)]
+    lines.append(
+        f"Заголовки: {len(headings)} | "
+        f"Таблицы: {len(page.get('tables') or [])} | "
+        f"Списки: {len(page.get('lists') or [])}"
+    )
+    if headings:
+        preview = "; ".join(item["text"] for item in headings[:4])
+        lines.append(f"Заголовки страницы: {preview}")
+    warnings = page.get("warnings") or []
+    if warnings:
+        lines.append("Предупреждения: " + "; ".join(warnings))
     return "\n".join(lines)
