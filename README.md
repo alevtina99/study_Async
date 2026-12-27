@@ -1,6 +1,6 @@
 # Parallelism & Async
 
-Учебный асинхронный веб-краулер на Python. К концу курса он должен параллельно забирать сотни страниц, разбирать HTML, ограничивать скорость, повторять сбои, учитывать `robots.txt` и сохранять результат. Сейчас готовы день 1 и день 2.
+Учебный асинхронный веб-краулер на Python. К концу курса он должен параллельно забирать сотни страниц, разбирать HTML, ограничивать скорость, повторять сбои, учитывать `robots.txt` и сохранять результат. Сейчас готовы дни 1–3.
 
 ## День 1
 
@@ -24,7 +24,13 @@
 
 `application/json` не разбирается как HTML: возвращается пустой каркас с предупреждением в `warnings`. lxml обычно восстанавливает кривую разметку, поэтому «битый» HTML часто всё же даёт частичный результат без ошибки. Пустой документ и сбой отдельного extractor попадают в `warnings` явно.
 
-Дни 3–7 (лимиты вежливости, повторы, сохранение, `robots.txt`, статистика) ещё впереди. Зависимость `aiofiles` стоит в `requirements.txt` заранее: она понадобится, когда появится запись файлов.
+## День 3
+
+В том же `crawler.py`: `CrawlerQueue` (приоритеты, дедуп, глубина в `get_next -> (url, depth)`), `SemaphoreManager` (глобальный лимит и потолок на домен) и `AsyncCrawler.crawl`. Обход кладёт найденные ссылки в очередь, режет по `max_depth`, `same_domain_only`, `include_patterns` / `exclude_patterns`, не обрабатывает дубликаты и пишет прогресс в лог. Результат прогона — `processed_urls` в памяти (запись в файлы позже).
+
+Очередь краулера внутренняя: снаружи статистика через `get_queue_stats()`. Пока идёт `crawl`, публичные `fetch_url` / `fetch_urls` / `fetch_and_parse` бросают `RuntimeError`; повторный параллельный `crawl` на том же объекте — тоже. Пустой или целиком отфильтрованный `start_urls` и битый regex дают `ValueError`. Ключи `visited_urls`, `processed_urls` и `failed_urls` нормализованы (`normalize_url_key`: схема и хост в нижнем регистре, без fragment и default port, один хвостовой `/` кроме корня). `http` и `https` остаются разными ключами. Если `max_per_domain` не передали, он равен `max_concurrent`; явный больший лимит хранится, но на один хост одновременно уходит не больше `min(max_concurrent, max_per_domain)`. Старт обхода имеет глубину 0; `crawl(..., max_depth=...)` может переопределить лимит конструктора. JSON и редирект на чужой домен при `same_domain_only` попадают в `failed_urls`, а не в результат. `history.size` — длина тела в байтах; в начале `crawl` `history` очищается.
+
+Дни 4–7 (лимиты вежливости, повторы, сохранение, `robots.txt`, статистика) ещё впереди. Зависимость `aiofiles` стоит в `requirements.txt` заранее: она понадобится, когда появится запись файлов.
 
 ## Структура
 
@@ -34,14 +40,16 @@
 ├── pytest.ini
 ├── demonstration_notebook.ipynb
 ├── src/
-│   ├── main.py         демонстрация загрузки и парсинга
-│   ├── crawler.py      AsyncCrawler, RequestRecord, FetchError
+│   ├── main.py         демонстрация загрузки, парсинга и crawl
+│   ├── crawler.py      очередь, семафоры, AsyncCrawler
 │   ├── html_parser.py  HTMLParser
 │   └── utils.py        лог и текстовые отчёты
 └── tests/
     ├── conftest.py     локальный HTTP-сервер
     ├── test_main.py
-    └── test_parser.py
+    ├── test_parser.py
+    ├── test_queue.py
+    └── test_crawl.py
 ```
 
 ## Запуск
@@ -56,7 +64,7 @@ python -m pytest
 
 Тот же сценарий дня 1 — в `demonstration_notebook.ipynb`. Ноутбук общий на весь проект: следующие дни дописываются в него снизу. Запускать из этой папки, ячейки сверху вниз. Нужна сеть.
 
-Скрипт `python src/main.py` сначала показывает день 1: восемь адресов параллельно и сравнение с последовательной загрузкой. Затем день 2: загружает несколько страниц и печатает заголовок, длину текста, ссылки и число картинок. Тесты наружу не ходят, они поднимают сервер на `127.0.0.1`.
+Скрипт `python src/main.py` показывает дни 1–3 подряд. Тесты наружу не ходят, они поднимают сервер на `127.0.0.1`.
 
 ## Пример
 
@@ -67,20 +75,17 @@ from crawler import AsyncCrawler
 
 
 async def main():
-    crawler = AsyncCrawler(max_concurrent=5)
-    urls = [
-        "https://example.com",
-        "https://httpbin.org/delay/1",
-        "https://httpbin.org/delay/2",
-    ]
-    results = await crawler.fetch_urls(urls)
+    crawler = AsyncCrawler(max_concurrent=10, max_depth=2)
+    results = await crawler.crawl(
+        start_urls=["https://example.com"],
+        max_pages=50,
+        same_domain_only=True,
+    )
     await crawler.close()
-    print(f"Загружено {len(results)} страниц")
+    print(f"Обработано: {len(results)} страниц")
 
 
 asyncio.run(main())
 ```
 
-Запускать этот фрагмент из каталога `src` или с `src` в `PYTHONPATH`. `fetch_urls` возвращает словарь только успешных страниц. Ошибка одного URL попадает в лог и в `crawler.history`, остальные запросы продолжаются. `fetch_url` в случае сбоя выбрасывает `FetchError`.
-
-Тот же клиент можно открыть как асинхронный контекстный менеджер: сессия закроется при выходе из блока.
+Запускать из каталога `src` или с `src` в `PYTHONPATH`. `crawl` возвращает словарь успешных разобранных страниц с нормализованными ключами. `get_queue_stats()` отдаёт очередь и текущее число активных загрузок. `get_next` у очереди отдаёт пару `(url, depth)`. Ошибка одного URL при пакетной загрузке попадает в лог и в `history`; при `crawl` — ещё и в `failed_urls`.
